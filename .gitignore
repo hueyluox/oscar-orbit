@@ -1,0 +1,28 @@
+# Python & macOS 缓存
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# PlatformIO 构建与依赖缓存
+.pio/
+firmware-thin/.pio/
+firmware/.pio/
+*.bin
+*.elf
+*.map
+
+# 原机闪存备份与本机运行态/密钥（绝不入 Git）
+backups/
+logs/
+*.log
+*.pid
+*token*
+*secret*
+*.env
+
+# Swift 构建产物（本地按需用 menubar/build.sh 编译，不提交二进制与签名）
+menubar/.build/
+menubar/dist/
+
+# 个人本地交接笔记（仅留本机，不进公开仓库）
+下次打开先读.md

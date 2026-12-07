@@ -11,14 +11,14 @@
 - 点外圈对应钟点边缘或按左右键，**~50ms 本地秒切**查看详情；
 - 点中央「直达终端」直接把 Mac 焦点切回对应的 iTerm2 / Ghostty 分屏。
 
-## 核心特性（v2.7）
+## 核心特性（v2.8）
 
 - **100% 本地安全**：仅读取 Antigravity 官方本地 Hooks（`~/.gemini/config/hooks.json`）与本机进程 / `annotations/*.pbtxt` 短标题，**零 OAuth 访问、零外网轮询**。
 - **全屏 8-bit 像素风**：Mac 原生 CoreGraphics 在 `233×233` 像素网格绘制后 2× 最近邻整数放大至 `466×466` 满屏贴边表盘，搭配手绘 5×7 像素时钟、充电闪电胶囊与 3D 街机按钮。
 - **ESP32-S3 双核异步解码 + 50 FPS 局部脏矩形流光**：Core 0 后台静默把最多 12 个窗口槽预解码进 C152 的 8MB PSRAM；Core 1 专注 50 FPS 局部脏矩形刷新运行/并行像素流光（单次刷屏 `<2ms`），彻底告别卡顿与帧阻塞。
 - **固定钟点外圈 + ~50ms 秒切**：外圈按终端 `tty` 编号固定位置（只变颜色不乱跳位），左右实体键与 **360° 外圈边缘直点**直接从 PSRAM 切换，零解码、零等网。
 - **克制盲辨震动**：1 拍交付完成 / 2 拍等你选择 / 3 拍报错停住；支持「正常 / 仅急事 / 静音」三档，正盯屏操作键鼠时自动静默，离开键鼠 25 秒自动恢复提醒。
-- **拔电自动真息屏 + Wi-Fi 无线 OTA**：拔电 35 秒降亮、3 分钟 AMOLED 真息屏，轻点/按键/来急事瞬醒；后续升级固件走本机随机 `device_token` 鉴权的局域网 Wi-Fi OTA（~8 秒完成，免插数据线）。
+- **95%/80% 桌面护电停充 + 拔电自动真息屏 + Wi-Fi 无线 OTA**：插线充至 95% 自动由 `M5PM1` 芯片断开充电回路（掉至 80% 恢复），消除满电浮充打嗝电感低频蜂鸣并保护电芯，拔线/重启前自动恢复充电使能；拔电 35 秒降亮、3 分钟 AMOLED 真息屏，轻点/按键/来急事瞬醒；后续升级固件走本机随机 `device_token` 鉴权的局域网 Wi-Fi OTA（~8 秒完成，免插数据线）。
 - **三端同源**：C152 实体手表 + 1:1 高清浏览器控制台（`http://127.0.0.1:4660`）+ 原生 SwiftUI Mac 顶部菜单栏状态圆点与悬浮胶囊。
 
 ## 硬件与环境要求
@@ -95,7 +95,7 @@ python3 -m unittest discover -s tests -v
 ```text
 oscar-orbit/
 ├── daemon/                 # 状态机、CoreGraphics 像素表盘渲染、Wi-Fi/PSRAM 桥、双终端控制、Hooks UDP 中继、HTTP/SSE 服务
-├── firmware-thin/          # C152 固件（orbit-thin-v2.7-pixel-dc：双核异步解码、12 槽 PSRAM、50fps 像素流光、AMOLED 真息屏、Wi-Fi OTA）
+├── firmware-thin/          # C152 固件（orbit-thin-v2.8-chg-guard：双核异步解码、12 槽 PSRAM、50fps 像素流光、95%/80% 护电停充、AMOLED 真息屏、Wi-Fi OTA）
 ├── menubar/                # 原生 SwiftUI macOS 菜单栏圆点与置顶悬浮胶囊源码及打包脚本
 ├── simulator/              # 与真机 100% 同源渲染帧与触控热区的本地浏览器控制台
 ├── scripts/                # 开机自启、Hooks 安装、Wi-Fi 配网、Wi-Fi 无线 OTA 刷机脚本

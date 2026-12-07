@@ -1,4 +1,4 @@
-# Oscar Orbit 通信协议（v2.7 无线薄客户端 + 双核 PSRAM）
+# Oscar Orbit 通信协议（v2.8 无线薄客户端 + 双核 PSRAM + 桌面护电）
 
 本协议服务于同一本地引擎（`daemon.server`）下的三端：
 - **M5Stack StopWatch C152**（局域网 Wi-Fi TCP `:4662` 为主，USB CDC `115200` 为备）
@@ -43,7 +43,8 @@ AUTH <device_token>\n
 | 触控方向 | `O <0..7>\n` | 持久化触控旋转映射至 NVS；回 `OOK` |
 | Wi-Fi 配网 | `NET <ssid>\t<pass>\t<host>\t<mdns>\t<port>\t<tok>\n` | 写入手表 NVS 并立即重连 2.4GHz Wi-Fi；回 `NETOK` |
 | 无线 OTA | `OTA <size> <crc32_hex>\n<firmware_bin>` | 流式写入 OTA 分区、核对 CRC32 后自动重启；回 `OTAOK` / `OTAERR ...` |
-| 诊断与维护 | `INFO` / `I` / `PING` / `WIFI?` / `BOOTLOADER` | 返回电量/充电/RSSI/PSRAM 缓存状态、固件版本或进入 USB 下载模式 |
+| 护电停充 | `CHG AUTO` / `CHG ON` / `CHG OFF` | 切换 M5PM1 桌面护电池策略（默认 `AUTO`：插线 `>=95%` 关 `CHG_EN`、`<=80%` 恢复；拔线/重启自动恢复 `CHG_EN=1`）；回 `CHGOK ...` |
+| 诊断与维护 | `INFO` / `I` / `PING` / `WIFI?` / `BOOTLOADER` | 返回电量/外接供电/护电停充/电压/RSSI/PSRAM 缓存状态、固件版本或进入 USB 下载模式 |
 
 ---
 
@@ -54,7 +55,7 @@ AUTH <device_token>\n
 | 本地按键/切换 | `K L\n` / `K R\n` | 左键顺切、右键逆切（若目标槽位已在 PSRAM 中则先本地秒切再上报 `S <slot>`） |
 | 本地已切换槽位 | `S <slot>\n` | C152 通过实体键或 360° 外圈边缘直点完成本地 PSRAM 秒切后同步给 Mac |
 | 触控手势 | `T <x0> <y0> <x1> <y1> <durMs>\n` | 屏幕触控起止坐标与按压时长（Mac 端负责处理中央「直达终端」、顶部切表盘等交互） |
-| 设备遥测 | `I <json>\n` | 启动时、电量/充电变化时与周期上报：`build`, `batt`, `chg`, `link`, `ip`, `rssi`, `psramSlots`, `cachedSlots`, `wake` 等 |
+| 设备遥测 | `I <json>\n` | 启动时、插拔线/电量/护电状态变化时与周期上报：`fw`, `batt`, `chg`, `ext`, `actChg`, `chgGuard`, `vbat`, `vbus`, `link`, `ip`, `rssi`, `slots` 等 |
 
 ---
 

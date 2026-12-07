@@ -6,6 +6,7 @@
 #include <Arduino.h>
 #include <ESPmDNS.h>
 #include <M5Unified.h>
+#include <utility/M5IOE1_Class.hpp>
 #include <Preferences.h>
 #include <Update.h>
 #include <WiFi.h>
@@ -21,7 +22,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareId = "orbit-thin-v2.7-pixel-dc";
+constexpr const char* kFirmwareId = "orbit-thin-v2.8-chg-guard";
 constexpr int kPanelSize = 466;
 constexpr int kMaxCacheSlots = 12;
 constexpr float kOuterRingHitRadius = 178.0f;
@@ -34,6 +35,11 @@ constexpr uint32_t kTouchReleaseConfirmMs = 45;
 constexpr uint32_t kAnimIntervalMs = 20;  // ~50 FPS 局部脏矩形丝滑微动效（每帧仅推 <2ms）
 constexpr uint8_t kLocalClickIntensity = 65;
 constexpr uint32_t kLocalClickMs = 22;
+// 桌面常插电护电池滞回阈值：充到 >=95% 由 M5PM1 芯片级断开充电回路，掉到 <=80% 再恢复，避开 4.2V 满电浮充打嗝与电感低频蜂鸣
+constexpr uint8_t kChargeStopPct = 95;
+constexpr uint8_t kChargeResumePct = 80;
+constexpr uint8_t kChargeDebounceSamples = 2;  // 连续 2 次采样（6 秒）防电压瞬时波动误切
+constexpr uint16_t kExtVbusThresholdMv = 4200;
 
 struct DirtyBox {
   bool valid = false;
@@ -100,7 +106,14 @@ uint8_t userBrightness = 140;
 bool batteryDimmed = false;
 bool screenSleeping = false;
 uint8_t batteryPct = 100;
-bool charging = false;
+uint16_t batteryMv = 0;
+uint16_t vbusMv = 0;
+bool extPower = false;             // 是否接通 USB/5V 外接电源（满电停充时仍为 true）
+bool charging = false;             // 当前是否正在向电芯充电
+bool chargeGuardEnabled = true;    // 默认开启 95%/80% 桌面护电池停充
+bool chargePausedByGuard = false;  // 当前是否已由护电策略关闭 CHG_EN
+uint8_t chargeHighStreak = 0;
+uint8_t chargeLowStreak = 0;
 
 uint32_t framesOk = 0;
 uint32_t framesErr = 0;
@@ -175,10 +188,58 @@ void applyBrightness() {
   M5.Display.setBrightness(b);
 }
 
-void refreshBatteryNow() {
+void setHardwareChargeEnabled(bool enable) {
+  M5.Power.setBatteryCharge(enable);
+  chargePausedByGuard = !enable;
+}
+
+void refreshBatteryNow(bool immediateGuard = false) {
+  const int16_t vbat = M5.Power.getBatteryVoltage();
+  const int16_t vbus = M5.Power.getVBUSVoltage();
+  const auto src = M5.Power.M5pm1.getPowerSource();
   const int32_t lvl = M5.Power.getBatteryLevel();
-  if (lvl >= 0 && lvl <= 100) batteryPct = static_cast<uint8_t>(lvl);
-  charging = M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging;
+
+  const bool batteryValid = (vbat >= 2500 && vbat <= 4500 && lvl >= 0 && lvl <= 100);
+  if (batteryValid) {
+    batteryMv = static_cast<uint16_t>(vbat);
+    batteryPct = static_cast<uint8_t>(lvl);
+  }
+  vbusMv = (vbus > 0) ? static_cast<uint16_t>(vbus) : 0;
+  extPower = (src == m5::M5PM1_Class::vin || src == m5::M5PM1_Class::vinout || vbusMv >= kExtVbusThresholdMv);
+
+  // 安全红线：一旦拔掉充电线，必须立刻恢复 M5PM1 CHG_EN=1（因为 M5PM1 关机不断电，确保电池耗尽关机后再插线一定能充）
+  if (!extPower || !chargeGuardEnabled) {
+    chargeHighStreak = 0;
+    chargeLowStreak = 0;
+    if (chargePausedByGuard) {
+      setHardwareChargeEnabled(true);
+    }
+  } else if (batteryValid) {
+    if (!chargePausedByGuard) {
+      chargeLowStreak = 0;
+      if (batteryPct >= kChargeStopPct) {
+        if (immediateGuard || ++chargeHighStreak >= kChargeDebounceSamples) {
+          setHardwareChargeEnabled(false);
+          chargeHighStreak = 0;
+        }
+      } else {
+        chargeHighStreak = 0;
+      }
+    } else {
+      chargeHighStreak = 0;
+      if (batteryPct <= kChargeResumePct) {
+        if (++chargeLowStreak >= kChargeDebounceSamples) {
+          setHardwareChargeEnabled(true);
+          chargeLowStreak = 0;
+        }
+      } else {
+        chargeLowStreak = 0;
+      }
+    }
+  }
+
+  charging = extPower && !chargePausedByGuard &&
+             (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
 }
 
 bool wakeScreen() {
@@ -501,10 +562,11 @@ void sendInfoLine(Stream& out, const char* linkName) {
   const int rssi = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
   const String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "";
   out.printf(
-      "I {\"fw\":\"%s\",\"link\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"w\":%d,\"h\":%d,\"batt\":%u,\"chg\":%d,\"ori\":%u,\"slots\":%d,\"frames\":%lu,\"errs\":%lu}\n",
+      "I {\"fw\":\"%s\",\"link\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"w\":%d,\"h\":%d,\"batt\":%u,\"chg\":%d,\"ext\":%d,\"actChg\":%d,\"chgGuard\":%d,\"vbat\":%u,\"vbus\":%u,\"ori\":%u,\"slots\":%d,\"frames\":%lu,\"errs\":%lu}\n",
       kFirmwareId, linkName, ip.c_str(), rssi,
       M5.Display.width(), M5.Display.height(),
-      batteryPct, charging ? 1 : 0, touchOrient, maxReadySlots,
+      batteryPct, extPower ? 1 : 0, extPower ? 1 : 0, charging ? 1 : 0,
+      chargePausedByGuard ? 1 : 0, batteryMv, vbusMv, touchOrient, maxReadySlots,
       static_cast<unsigned long>(framesOk), static_cast<unsigned long>(framesErr));
 }
 
@@ -776,6 +838,7 @@ void handleOtaUpload(Stream& io, size_t totalLen, uint32_t expectedCrc) {
   drawBootBanner("OTA OK · REBOOTING");
   io.println("OTAOK");
   io.flush();
+  setHardwareChargeEnabled(true);  // 重启前恢复默认充电使能
   delay(250);
   esp_restart();
 }
@@ -924,9 +987,34 @@ void handleCommand(Stream& io, const char* linkName, const char* line) {
     return;
   }
 
+  if (std::strncmp(line, "CHG ", 4) == 0) {
+    const char* arg = line + 4;
+    if (std::strcmp(arg, "AUTO") == 0) {
+      chargeGuardEnabled = true;
+      chargeHighStreak = 0;
+      chargeLowStreak = 0;
+      refreshBatteryNow(true);
+      io.printf("CHGOK AUTO guard=%d\n", chargePausedByGuard ? 1 : 0);
+    } else if (std::strcmp(arg, "ON") == 0 || std::strcmp(arg, "1") == 0) {
+      chargeGuardEnabled = false;
+      setHardwareChargeEnabled(true);
+      refreshBatteryNow(false);
+      io.println("CHGOK ON");
+    } else if (std::strcmp(arg, "OFF") == 0 || std::strcmp(arg, "0") == 0) {
+      chargeGuardEnabled = true;
+      if (extPower) setHardwareChargeEnabled(false);
+      refreshBatteryNow(false);
+      io.printf("CHGOK OFF guard=%d\n", chargePausedByGuard ? 1 : 0);
+    } else {
+      io.println("CHGERR arg");
+    }
+    return;
+  }
+
   if (std::strcmp(line, "BOOTLOADER") == 0) {
     io.println("OK BOOTLOADER");
     io.flush();
+    setHardwareChargeEnabled(true);
     REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
     delay(40);
     esp_restart();
@@ -1125,28 +1213,31 @@ void pollPower() {
   serviceHaptic();
   if (now - lastPowerPollMs >= 3000) {
     lastPowerPollMs = now;
+    const bool prevExt = extPower;
     const bool prevChg = charging;
+    const bool prevGuard = chargePausedByGuard;
     const uint8_t prevPct = batteryPct;
-    refreshBatteryNow();
-    // 插拔充电线或电量变化时 3 秒内立刻上报 Mac，闪电图标即时响应
-    if ((charging != prevChg || batteryPct != prevPct) && tcpClient.connected()) {
+    refreshBatteryNow(false);
+    // 插拔充电线、护电停充切换或电量变化时 3 秒内立刻上报 Mac，闪电图标即时响应
+    if ((extPower != prevExt || charging != prevChg || chargePausedByGuard != prevGuard || batteryPct != prevPct) &&
+        tcpClient.connected()) {
       sendInfoLine(tcpClient, "wifi");
       lastTcpKeepaliveMs = now;
     }
   }
   const uint32_t idleMs = now - lastActivityMs;
-  if (!charging && !batteryDimmed && idleMs > kBatteryDimAfterMs) {
+  if (!extPower && !batteryDimmed && idleMs > kBatteryDimAfterMs) {
     batteryDimmed = true;
     applyBrightness();
     if (WiFi.status() == WL_CONNECTED) WiFi.setSleep(WIFI_PS_MIN_MODEM);
   }
-  if (!charging && !screenSleeping && idleMs > kBatterySleepAfterMs) {
+  if (!extPower && !screenSleeping && idleMs > kBatterySleepAfterMs) {
     screenSleeping = true;
     M5.Display.setBrightness(0);
     M5.Display.sleep();
     if (WiFi.status() == WL_CONNECTED) WiFi.setSleep(WIFI_PS_MIN_MODEM);
   }
-  if (charging && (batteryDimmed || screenSleeping)) {
+  if (extPower && (batteryDimmed || screenSleeping)) {
     wakeScreen();
   }
 }
@@ -1174,7 +1265,16 @@ void setup() {
   }
 
   loadNetConfig();
-  refreshBatteryNow();  // 开机首帧即读取真实电量与充电态，绝不先报假 100%
+  // 开机先强制关闭未使用的音频电源/功放与马达电平，并先恢复默认充电使能，再按真实电压评估 95%/80% 桌面护电停充
+  if (M5.getBoard() == m5::board_t::board_M5StopWatch) {
+    auto& ioe1 = M5.getIOExpander(0);
+    ioe1.digitalWrite(m5::M5IOE1_Class::gpio10, false);  // 扬声器功放 PA 关断
+    ioe1.digitalWrite(m5::M5IOE1_Class::gpio3, false);   // ES8311 音频电源关断
+    ioe1.digitalWrite(m5::M5IOE1_Class::gpio9, false);   // 马达 GPIO 锁低
+    M5.Power.setVibration(0);
+  }
+  setHardwareChargeEnabled(true);
+  refreshBatteryNow(true);  // 开机首帧即读取真实电量、外接供电并应用 95% 护电停充，绝不先报假 100%
   applyBrightness();
   jpgBuf = static_cast<uint8_t*>(ps_malloc(kMaxJpgBytes));
   decodeJpgBuf = static_cast<uint8_t*>(ps_malloc(kMaxJpgBytes));

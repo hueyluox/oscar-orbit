@@ -125,6 +125,11 @@ class ThinDisplayBridge:
             "build": "",
             "batt": None,
             "chg": False,
+            "ext": False,
+            "actChg": False,
+            "chgGuard": False,
+            "vbat": None,
+            "vbus": None,
             "decodeMs": None,
             "pushMs": None,
             "jpgBytes": None,
@@ -219,6 +224,11 @@ class ThinDisplayBridge:
                     "build": "",
                     "batt": None,
                     "chg": False,
+                    "ext": False,
+                    "actChg": False,
+                    "chgGuard": False,
+                    "vbat": None,
+                    "vbus": None,
                     "decodeMs": None,
                     "pushMs": None,
                     "jpgBytes": None,
@@ -296,6 +306,16 @@ class ThinDisplayBridge:
                         self._dev_state["build"] = str(info.get("fw") or "")
                         self._dev_state["batt"] = info.get("batt")
                         self._dev_state["chg"] = bool(info.get("chg"))
+                        if "ext" in info:
+                            self._dev_state["ext"] = bool(info.get("ext"))
+                        if "actChg" in info:
+                            self._dev_state["actChg"] = bool(info.get("actChg"))
+                        if "chgGuard" in info:
+                            self._dev_state["chgGuard"] = bool(info.get("chgGuard"))
+                        if "vbat" in info:
+                            self._dev_state["vbat"] = int(info.get("vbat") or 0)
+                        if "vbus" in info:
+                            self._dev_state["vbus"] = int(info.get("vbus") or 0)
                         if "slots" in info:
                             self._dev_state["psramSlots"] = int(info.get("slots") or 0)
                         if info.get("ip"):

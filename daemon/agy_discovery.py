@@ -69,9 +69,9 @@ def _load_process_table() -> dict[int, tuple[int, str, str]]:
 
 
 def detect_parent_terminal(pid: int, proc_table: dict[int, tuple[int, str, str]]) -> str:
-    """顺着父进程链识别该 agy 运行在 iTerm2 还是 Ghostty 里。"""
+    """顺着父进程链识别该 agy 运行在 iTerm2、Ghostty 还是 Orca 里。"""
     cur = pid
-    for _ in range(8):
+    for _ in range(10):
         entry = proc_table.get(cur)
         if not entry:
             break
@@ -81,6 +81,8 @@ def detect_parent_terminal(pid: int, proc_table: dict[int, tuple[int, str, str]]
             return "iterm"
         if "ghostty" in low:
             return "ghostty"
+        if "orca" in low:
+            return "orca"
         if ppid <= 1 or ppid == cur:
             break
         cur = ppid
@@ -152,9 +154,11 @@ class AgyLocalDiscovery:
 
     def __init__(self) -> None:
         self._pid_conv_cache: dict[int, tuple[float, str]] = {}
+        self.last_proc_table: dict[int, tuple[int, str, str]] = {}
 
     def scan(self) -> list[dict[str, Any]]:
         proc_table = _load_process_table()
+        self.last_proc_table = proc_table
         agy_procs: list[tuple[int, str, str]] = []
         for pid, (ppid, tty, comm) in proc_table.items():
             base = os.path.basename(comm)

@@ -20,6 +20,11 @@ LOG_FILE = STATE_DIR / "daemon.log"
 
 AGY_DATA_DIR = Path.home() / ".gemini" / "antigravity-cli"
 AGY_ANNOTATIONS_DIR = AGY_DATA_DIR / "annotations"
+ORCA_SESSIONS_DIR = AGY_DATA_DIR / "orca-sessions"
+ORCA_APP_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "orca"
+ORCA_SESSION_DB = ORCA_APP_SUPPORT_DIR / "agent-session-domain.db"
+ORCA_LAST_STATUS_DB = ORCA_APP_SUPPORT_DIR / "agent-hooks" / "last-status.db"
+ORCA_ORCHESTRATION_DB = ORCA_APP_SUPPORT_DIR / "orchestration.db"
 
 # 状态码（与 firmware-thin/src/main.cpp 及 docs/PROTOCOL.md 严格一致）
 STATUS_WAIT = 1    # 等待用户回复 / ask_question / 审批
@@ -82,6 +87,10 @@ IDLE_CLOCK_SECONDS = 180          # 全员空闲 3 分钟切入极简桌面表�
 ALERT_BANNER_SECONDS = 7.0        # 新提醒弹卡持续秒数
 RUN_STALE_SECONDS = 150           # 无新事件超过此时间自动降为待命，防止卡死蓝灯
 DISCOVERY_INTERVAL_SECONDS = 2.0  # 本地进程与终端状态巡检周期
+ORCA_DISCOVERY_INTERVAL_SECONDS = 4.0  # Orca CLI 触发最小防抖间隔（避免短时间连续拉起 114 MB Node 子进程）
+ORCA_ACTIVE_HEARTBEAT_SECONDS = 20.0  # Orca 有活跃任务时的低频兜底心跳（流式吐字期间不再每 4 秒拉 CLI）
+ORCA_IDLE_HEARTBEAT_SECONDS = 60.0  # Orca 全待命且语义状态无变更时的极低频心跳
+ORCA_BOT_DORMANT_SECONDS = 900.0  # Bot 常驻主页超过 15 分钟无活动且无未读时暂不上表盘
 
 # 串口设备识别（严禁误连 Anker Billboard）
 C152_ALLOWED_VIDS = {0x303A}      # Espressif 原生 USB CDC/JTAG

@@ -100,12 +100,22 @@ final class OrbitStore: ObservableObject {
 
     private let baseURL = URL(string: "http://127.0.0.1:4660")!
     private var timer: Timer?
+    private var pollInterval: TimeInterval = 1.5
     var onSnapshotUpdate: ((OrbitSnapshot?, Bool) -> Void)?
     var onPillToggle: ((Bool) -> Void)?
 
     func start() {
         fetch()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
+        scheduleTimer(interval: 1.5)
+    }
+
+    private func scheduleTimer(interval: TimeInterval) {
+        if timer != nil && abs(pollInterval - interval) < 0.05 {
+            return
+        }
+        pollInterval = interval
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.fetch()
             }
@@ -122,11 +132,14 @@ final class OrbitStore: ObservableObject {
                 Task { @MainActor in
                     self.snapshot = decoded
                     self.online = true
+                    self.scheduleTimer(interval: 1.5)
                     self.onSnapshotUpdate?(decoded, true)
                 }
             } else {
                 Task { @MainActor in
                     self.online = false
+                    // 守护进程离线时自动退避到 5 秒轮询，减少无谓唤醒与 CPU 占用
+                    self.scheduleTimer(interval: 5.0)
                     self.onSnapshotUpdate?(self.snapshot, false)
                 }
             }
@@ -243,7 +256,7 @@ struct PopoverView: View {
                 ScrollView {
                     LazyVStack(spacing: 5) {
                         if snap.allSessions.isEmpty {
-                            Text("当前没有运行中的 agy 会话")
+                            Text("当前没有运行中的会话")
                                 .font(.system(size: 12))
                                 .foregroundColor(OrbitTheme.muted)
                                 .padding(.vertical, 28)
@@ -343,12 +356,12 @@ struct SessionRowView: View {
                 }
                 Spacer(minLength: 6)
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text(session.term == "iterm" ? "iTerm2" : session.term == "ghostty" ? "Ghostty" : "终端")
+                    Text(session.term == "orca" ? "Orca" : session.term == "iterm" ? "iTerm2" : session.term == "ghostty" ? "Ghostty" : "终端")
                         .font(.system(size: 10, weight: .medium))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(OrbitTheme.surface)
-                        .foregroundColor(session.term == "iterm" ? OrbitTheme.statusColor(5) : OrbitTheme.secondary)
+                        .foregroundColor(session.term == "orca" ? OrbitTheme.statusColor(4) : session.term == "iterm" ? OrbitTheme.statusColor(5) : OrbitTheme.secondary)
                         .cornerRadius(4)
                     Text(session.elapsedText)
                         .font(.system(size: 10.5, design: .monospaced))
@@ -427,7 +440,7 @@ struct FloatingPillView: View {
                     .cornerRadius(5)
             }
             .buttonStyle(.plain)
-            .help("一键跳到最需要处理的终端")
+            .help("一键跳到最需要处理的窗口")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -479,6 +492,8 @@ final class OrbitAppDelegate: NSObject, NSApplicationDelegate {
     private var popover: NSPopover!
     private var pillPanel: FloatingPillPanel?
     private let store = OrbitStore()
+    private var dotImageCache: [Int: NSImage] = [:]
+    private var lastStatusDisplayKey: String = ""
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -488,7 +503,7 @@ final class OrbitAppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(togglePopover(_:))
             button.target = self
             button.title = " Orbit"
-            button.image = makeDotImage(color: OrbitTheme.statusNSColor(6))
+            button.image = dotImage(forStatus: 6)
             button.imagePosition = .imageLeading
         }
 
@@ -512,35 +527,51 @@ final class OrbitAppDelegate: NSObject, NSApplicationDelegate {
         updatePillVisibility(store.showFloatingPill)
     }
 
-    private func makeDotImage(color: NSColor) -> NSImage {
+    private func dotImage(forStatus st: Int) -> NSImage {
+        if let cached = dotImageCache[st] {
+            return cached
+        }
+        let color = OrbitTheme.statusNSColor(st)
         let size = NSSize(width: 10, height: 10)
-        let img = NSImage(size: size)
-        img.lockFocus()
-        color.setFill()
-        NSBezierPath(ovalIn: NSRect(x: 1, y: 1, width: 8, height: 8)).fill()
-        img.unlockFocus()
+        let img = NSImage(size: size, flipped: false) { _ in
+            color.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 1, y: 1, width: 8, height: 8)).fill()
+            return true
+        }
         img.isTemplate = false
+        dotImageCache[st] = img
         return img
     }
 
     private func updateStatusItem(snap: OrbitSnapshot?, online: Bool) {
         guard let button = statusItem.button else { return }
-        guard online, let snap else {
-            button.image = makeDotImage(color: OrbitTheme.statusNSColor(2))
-            button.title = " Orbit"
+        let topSt: Int
+        let nextTitle: String
+        if !online || snap == nil {
+            topSt = 2
+            nextTitle = " Orbit"
+        } else if let snap {
+            topSt = snap.allSessions.first?.st ?? 6
+            if snap.attention > 0 && snap.busy > 0 {
+                nextTitle = " 忙\(snap.busy)·等\(snap.attention)"
+            } else if snap.attention > 0 {
+                nextTitle = " 等\(snap.attention)"
+            } else if snap.busy > 0 {
+                nextTitle = " 忙\(snap.busy)"
+            } else {
+                nextTitle = " \(snap.total)"
+            }
+        } else {
+            topSt = 6
+            nextTitle = " Orbit"
+        }
+        let displayKey = "\(topSt)|\(nextTitle)"
+        if displayKey == lastStatusDisplayKey {
             return
         }
-        let topSt = snap.allSessions.first?.st ?? 6
-        button.image = makeDotImage(color: OrbitTheme.statusNSColor(topSt))
-        if snap.attention > 0 && snap.busy > 0 {
-            button.title = " 忙\(snap.busy)·等\(snap.attention)"
-        } else if snap.attention > 0 {
-            button.title = " 等\(snap.attention)"
-        } else if snap.busy > 0 {
-            button.title = " 忙\(snap.busy)"
-        } else {
-            button.title = " \(snap.total)"
-        }
+        lastStatusDisplayKey = displayKey
+        button.image = dotImage(forStatus: topSt)
+        button.title = nextTitle
     }
 
     private func updatePillVisibility(_ show: Bool) {

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
@@ -16,9 +17,18 @@ from typing import Any
 from urllib.parse import urlparse
 
 try:
+    import objc
+except Exception:  # pragma: no cover
+    objc = None  # type: ignore[assignment]
+
+try:
     import Quartz
 except Exception:  # pragma: no cover
     Quartz = None  # type: ignore[assignment]
+
+
+def _autorelease_pool():
+    return objc.autorelease_pool() if objc is not None else nullcontext()
 
 from .agy_discovery import AgyLocalDiscovery, read_annotation_title
 from .config import (
@@ -27,6 +37,7 @@ from .config import (
     HOOK_UDP_PORT,
     HTTP_HOST,
     HTTP_PORT,
+    ORCA_DISCOVERY_INTERVAL_SECONDS,
     RUN_STALE_SECONDS,
     SETTINGS_FILE,
     SIMULATOR_DIR,
@@ -41,11 +52,13 @@ from .config import (
 )
 from .dial_renderer import render_dial_frames, sector_index_from_point
 from .models import OrbitStateEngine, SessionRecord, clean_title
-from .terminal_bridge import TerminalBridge
+from .orca_discovery import OrcaLocalDiscovery, is_orca_running
+from .terminal_bridge import TerminalBridge, _ax_trusted
 from .thin_bridge import ThinDisplayBridge
 
 TOOL_LABEL_CN = {
     "run_command": "正在执行命令",
+    "execute": "正在执行命令",
     "read_file": "正在阅读文件",
     "write_file": "正在写入文件",
     "edit_file": "正在修改代码",
@@ -66,6 +79,7 @@ class OrbitDaemon:
         self.udp_port = udp_port
         self.engine = OrbitStateEngine()
         self.discovery = AgyLocalDiscovery()
+        self.orca = OrcaLocalDiscovery()
         self.terminals = TerminalBridge()
         self.display = ThinDisplayBridge(
             on_input=self.handle_hardware_input,
@@ -87,6 +101,14 @@ class OrbitDaemon:
         self._focus_feedback_text = ""
         self._last_manual_nav_ts = 0.0
         self._last_alert_buzz_ts = 0.0
+        self._orca_native_to_key: dict[str, str] = {}
+        self._orca_child_to_parent: dict[str, str] = {}
+        self._orca_pane_to_key: dict[str, str] = {}
+        self._orca_seen_keys: set[str] = set()
+        self._orca_last_poll_ts: float = 0.0
+        self._orca_running: bool = False
+        self._orca_poll_hint: bool = False
+        self._orca_cli_polls: int = 0
         self._haptic_mode = "normal"  # normal: 完成轻单震+急事双震 | urgent: 仅等回复/报错 | silent: 静音
         self._httpd: ThreadingHTTPServer | None = None
         self._load_settings()
@@ -224,10 +246,24 @@ class OrbitDaemon:
         except Exception:
             return 0.0
 
+    def _evaluate_buzz(self, buzz_req: tuple[int, int, int, int, str] | None, actively_watching: bool, ts: float) -> bool:
+        if not buzz_req or actively_watching or self._haptic_mode == "silent":
+            return False
+        _, _, _, _, prio = buzz_req
+        if prio != "urgent" and self._haptic_mode != "normal":
+            return False
+        # 紧急事件（等回复/报错）冷却 2.5 秒，普通完成冷却 6 秒，防多代理连环轰炸
+        cooldown = 2.5 if prio == "urgent" else 6.0
+        if (ts - self._last_alert_buzz_ts) >= cooldown:
+            self._last_alert_buzz_ts = ts
+            return True
+        return False
+
     def apply_hook_event(self, payload: dict[str, Any], now: float | None = None) -> dict[str, Any]:
         ts = now if now is not None else time.time()
         event = str(payload.get("event") or "")
         conv_id = str(payload.get("conversationId") or "").strip()
+        root_conv_id = str(payload.get("rootConversationId") or "").strip()
         tty = str(payload.get("tty") or "").strip()
         pid = int(payload.get("agyPid") or 0)
         tool_name = str(payload.get("toolName") or "").strip()
@@ -237,6 +273,14 @@ class OrbitDaemon:
         last_input = str(payload.get("lastUserInput") or "").strip()
         model_name = str(payload.get("modelName") or "").strip()
         cwd = str(payload.get("cwd") or "").strip()
+        orca_pane_key = str(payload.get("orcaPaneKey") or "").strip()
+        orca_term_handle = str(payload.get("orcaTerminalHandle") or "").strip()
+        is_orca_hook = bool(
+            payload.get("isOrca")
+            or payload.get("orcaStructured")
+            or orca_pane_key
+            or orca_term_handle
+        )
 
         if not conv_id and not tty:
             return {"ok": False, "reason": "missing_id"}
@@ -246,10 +290,61 @@ class OrbitDaemon:
         buzz_req: tuple[int, int, int, int, str] | None = None
         idle_secs = self._user_idle_seconds()
         with self._lock:
-            rec = self._find_or_create_session(conv_id=conv_id, tty=tty, pid=pid, ts=ts)
+            # 1) Orca 子代理事件自动折叠回父会话，绝不冒出孤儿「未命名会话」卡
+            parent_key = self._orca_child_to_parent.get(conv_id, "")
+            if not parent_key and root_conv_id and conv_id and root_conv_id != conv_id:
+                parent_key = self._orca_native_to_key.get(root_conv_id) or root_conv_id
+            if parent_key:
+                parent_rec = self.engine.sessions.get(parent_key)
+                if parent_rec is not None:
+                    parent_rec.last_event_at = ts
+                    parent_rec.last_seen_at = ts
+                    if parent_rec.status == STATUS_RUN and event in ("PreInvocation", "PreToolUse"):
+                        parent_rec.status = STATUS_SWARM
+                        parent_rec.subagent_count = max(1, parent_rec.subagent_count)
+                        parent_rec.subtitle = f"{parent_rec.subagent_count} 个子代理并行"
+                    return {"ok": True, "key": parent_rec.key, "status": parent_rec.status, "buzzed": False, "subagent": True}
+                return {"ok": True, "ignored": "subagent", "buzzed": False}
+
+            # 2) 将 Orca 主对话的 Antigravity conversationId 精准路由到同一张 orca:<sid> 卡片
+            explicit_key = ""
+            if conv_id:
+                explicit_key = self._orca_native_to_key.get(conv_id, "")
+            if not explicit_key and orca_pane_key:
+                explicit_key = self._orca_pane_to_key.get(orca_pane_key, "")
+            if not explicit_key and (not tty) and conv_id and (is_orca_hook or self._orca_running):
+                looked = self.orca.lookup_orca_key_by_native_id(conv_id)
+                if looked:
+                    self._orca_native_to_key[conv_id] = looked
+                    explicit_key = looked
+                elif not self.orca.has_orca_session_marker(conv_id):
+                    # 无 tty 且既不在 Orca 会话表又无 orca-sessions 标记 → Orca 内部子代理，直接跳过防污染表盘
+                    return {"ok": True, "ignored": "orca_subagent", "buzzed": False}
+
+            rec = self._find_or_create_session(
+                conv_id=conv_id,
+                tty=tty,
+                pid=pid,
+                ts=ts,
+                explicit_key=explicit_key,
+            )
             rec.alive = True
             rec.last_event_at = ts
             rec.last_seen_at = ts
+            if explicit_key.startswith("orca:") or is_orca_hook:
+                rec.terminal_app = "orca"
+                if explicit_key.startswith("orca:") and not rec.orca_session_id:
+                    rec.orca_session_id = explicit_key[5:]
+                if not rec.orca_kind:
+                    rec.orca_kind = "terminal" if orca_term_handle else "chat"
+                if orca_term_handle:
+                    rec.terminal_id = orca_term_handle
+                if orca_pane_key:
+                    rec.orca_pane_key = orca_pane_key
+                if not rec.orca_agent_type:
+                    rec.orca_agent_type = "antigravity"
+                if rec.key not in self._orca_seen_keys:
+                    self._orca_poll_hint = True
             if model_name:
                 rec.model_name = model_name
             if cwd:
@@ -289,6 +384,7 @@ class OrbitDaemon:
                     rec.subtitle = TOOL_LABEL_CN.get(tool_name, f"执行 {tool_name}" if tool_name else "处理中…")
             elif event == "PostToolUse":
                 if tool_name == "ask_question":
+                    rec.active_tool = ""
                     rec.status = STATUS_RUN
                     rec.subtitle = "已收到选择，继续处理"
                 elif tool_err:
@@ -329,15 +425,7 @@ class OrbitDaemon:
             if rec.status != prev_status:
                 rec.state_changed_at = ts
 
-            should_buzz = False
-            if buzz_req and not actively_watching and self._haptic_mode != "silent":
-                _, _, _, _, prio = buzz_req
-                if prio == "urgent" or self._haptic_mode == "normal":
-                    # 紧急事件（等回复/报错）冷却 2.5 秒，普通完成冷却 6 秒，防多代理连环轰炸
-                    cooldown = 2.5 if prio == "urgent" else 6.0
-                    if (ts - self._last_alert_buzz_ts) >= cooldown:
-                        self._last_alert_buzz_ts = ts
-                        should_buzz = True
+            should_buzz = self._evaluate_buzz(buzz_req, actively_watching, ts)
 
             if trigger_alert:
                 self.engine.trigger_alert(rec, ts)
@@ -352,9 +440,32 @@ class OrbitDaemon:
         self._refresh_frame_and_broadcast(force_frame=False)
         return {"ok": True, "key": rec.key, "status": rec.status, "buzzed": should_buzz}
 
-    def _find_or_create_session(self, conv_id: str, tty: str, pid: int, ts: float) -> SessionRecord:
+    def _find_or_create_session(
+        self,
+        conv_id: str,
+        tty: str,
+        pid: int,
+        ts: float,
+        explicit_key: str = "",
+    ) -> SessionRecord:
+        if explicit_key and explicit_key in self.engine.sessions:
+            rec = self.engine.sessions[explicit_key]
+            if conv_id and not rec.conversation_id:
+                rec.conversation_id = conv_id
+            if tty:
+                rec.tty = tty
+            if pid:
+                rec.pid = pid
+            return rec
+
         if conv_id and conv_id in self.engine.sessions:
             rec = self.engine.sessions[conv_id]
+            if explicit_key and explicit_key != conv_id:
+                del self.engine.sessions[conv_id]
+                rec.key = explicit_key
+                self.engine.sessions[explicit_key] = rec
+                if self.engine.selected_key == conv_id:
+                    self.engine.selected_key = explicit_key
             if tty:
                 rec.tty = tty
             if pid:
@@ -364,16 +475,20 @@ class OrbitDaemon:
         if tty:
             for existing_key, existing in list(self.engine.sessions.items()):
                 if existing.tty == tty:
-                    if conv_id and existing_key != conv_id:
+                    target_key = explicit_key or conv_id
+                    if target_key and existing_key != target_key:
                         del self.engine.sessions[existing_key]
-                        existing.key = conv_id
-                        existing.conversation_id = conv_id
-                        self.engine.sessions[conv_id] = existing
+                        existing.key = target_key
+                        if conv_id:
+                            existing.conversation_id = conv_id
+                        self.engine.sessions[target_key] = existing
+                        if self.engine.selected_key == existing_key:
+                            self.engine.selected_key = target_key
                     if pid:
                         existing.pid = pid
                     return existing
 
-        key = conv_id or f"tty:{tty}"
+        key = explicit_key or conv_id or f"tty:{tty}"
         rec = SessionRecord(
             key=key,
             conversation_id=conv_id,
@@ -387,17 +502,224 @@ class OrbitDaemon:
         self.engine.sessions[key] = rec
         return rec
 
+    def sync_orca_sessions(self, parsed: dict[str, Any], now: float | None = None) -> list[tuple[int, int, int, int]]:
+        """把 Orca 巡检快照与内存会话状态机合并，处理去重、子代理清理和非 Hook 代理的震动提醒。"""
+        ts = now if now is not None else time.time()
+        idle_secs = self._user_idle_seconds()
+        buzz_queue: list[tuple[int, int, int, int]] = []
+
+        with self._lock:
+            self._orca_running = bool(parsed.get("running", True))
+            self._orca_native_to_key = dict(parsed.get("native_to_orca") or {})
+            self._orca_child_to_parent = dict(parsed.get("child_to_parent") or {})
+            self._orca_pane_to_key = dict(parsed.get("pane_to_orca") or {})
+
+            # 清理先前尚未识别前混入的 Orca 子代理孤儿卡片
+            for child_id in list(self._orca_child_to_parent.keys()):
+                if child_id in self.engine.sessions and not self.engine.sessions[child_id].tty:
+                    del self.engine.sessions[child_id]
+
+            seen_orca: set[str] = set()
+            for item in parsed.get("sessions") or []:
+                orca_key = str(item.get("key") or "")
+                if not orca_key:
+                    continue
+                seen_orca.add(orca_key)
+                native_id = str(item.get("conversation_id") or "")
+
+                # 若此前 Hook 先用 native_id 建了临时卡片，这里平滑合并进 orca:<sid>，保证零重复
+                if native_id and native_id in self.engine.sessions and native_id != orca_key:
+                    old = self.engine.sessions.pop(native_id)
+                    if orca_key not in self.engine.sessions:
+                        old.key = orca_key
+                        self.engine.sessions[orca_key] = old
+                    else:
+                        cur = self.engine.sessions[orca_key]
+                        if old.tty and not cur.tty:
+                            cur.tty = old.tty
+                        if old.pid and not cur.pid:
+                            cur.pid = old.pid
+                    if self.engine.selected_key == native_id:
+                        self.engine.selected_key = orca_key
+
+                is_new = orca_key not in self.engine.sessions
+                rec = self.engine.sessions.get(orca_key)
+                if rec is None:
+                    rec = SessionRecord(
+                        key=orca_key,
+                        conversation_id=native_id,
+                        terminal_app="orca",
+                        started_at=float(item.get("state_started_at") or ts),
+                        state_changed_at=float(item.get("state_started_at") or ts),
+                        last_event_at=float(item.get("updated_at") or ts),
+                        last_seen_at=ts,
+                    )
+                    self.engine.sessions[orca_key] = rec
+
+                rec.alive = True
+                rec.terminal_app = "orca"
+                rec.last_seen_at = ts
+                if native_id:
+                    rec.conversation_id = native_id
+                rec.orca_session_id = str(item.get("orca_session_id") or "")
+                rec.orca_kind = str(item.get("orca_kind") or "chat")
+                rec.orca_agent_type = str(item.get("orca_agent_type") or "")
+                rec.orca_worktree_id = str(item.get("orca_worktree_id") or "")
+                rec.orca_worktree_selector = str(item.get("orca_worktree_selector") or "")
+                rec.orca_workspace_kind = str(item.get("orca_workspace_kind") or "")
+                rec.orca_workspace_name = str(item.get("orca_workspace_name") or "")
+                rec.orca_bot_name = str(item.get("orca_bot_name") or "")
+                rec.orca_tab_title = str(item.get("orca_tab_title") or "")
+                rec.orca_pane_key = str(item.get("orca_pane_key") or "")
+                rec.orca_is_active_ws = bool(item.get("orca_is_active_ws"))
+                if item.get("terminal_id"):
+                    rec.terminal_id = str(item["terminal_id"])
+                if item.get("cwd"):
+                    rec.cwd = str(item["cwd"])
+                if int(item.get("slot_order") or 0) > 0:
+                    rec.slot_order = int(item["slot_order"])
+                if item.get("title"):
+                    rec.title = str(item["title"])
+
+                orca_state = str(item.get("orca_state") or "idle")
+                unread = bool(item.get("unread"))
+                sub_cnt = int(item.get("active_subagents") or 0)
+                tool_name = str(item.get("tool_name") or "")
+                prev_status = rec.status
+                actively_watching = rec.is_foreground and (idle_secs < 25.0)
+                new_status = prev_status
+                trigger_alert = False
+                buzz_req: tuple[int, int, int, int, str] | None = None
+
+                if orca_state == "waiting":
+                    new_status = STATUS_WAIT
+                    rec.subtitle = "等你回复或审批"
+                    rec.last_event_at = ts
+                    if not is_new and prev_status != STATUS_WAIT:
+                        trigger_alert = True
+                        buzz_req = (115, 38, 2, 90, "urgent")
+                elif orca_state == "error":
+                    rec.subagent_count = 0
+                    rec.active_tool = ""
+                    new_status = STATUS_ERR
+                    rec.subtitle = "执行出现异常"
+                    rec.last_event_at = ts
+                    if not is_new and prev_status != STATUS_ERR:
+                        trigger_alert = True
+                        buzz_req = (145, 52, 3, 85, "urgent")
+                elif orca_state in ("working", "swarm"):
+                    rec.last_event_at = ts
+                    # 保护 Antigravity Hook 刚标上的 ask_question 待答状态，不被 Orca 短暂 working 盖掉
+                    if rec.status == STATUS_WAIT and rec.active_tool == "ask_question":
+                        new_status = STATUS_WAIT
+                    else:
+                        rec.subagent_count = sub_cnt
+                        new_status = STATUS_SWARM if sub_cnt > 0 else STATUS_RUN
+                        if sub_cnt > 0:
+                            rec.subtitle = f"{sub_cnt} 个子代理并行"
+                        elif (rec.status != new_status) or (not rec.subtitle) or (rec.orca_agent_type != "antigravity"):
+                            rec.subtitle = TOOL_LABEL_CN.get(tool_name, "正在处理任务")
+                elif orca_state == "interrupted":
+                    rec.subagent_count = 0
+                    rec.active_tool = ""
+                    new_status = STATUS_IDLE
+                    rec.subtitle = "已取消，当前待命"
+                elif orca_state == "done":
+                    rec.subagent_count = 0
+                    rec.active_tool = ""
+                    if is_new:
+                        new_status = STATUS_DONE if unread else STATUS_IDLE
+                        rec.unread_done = unread
+                        rec.subtitle = "已交付，等你验收" if unread else "当前待命"
+                    elif prev_status in (STATUS_RUN, STATUS_SWARM, STATUS_WAIT):
+                        new_status = STATUS_DONE
+                        rec.unread_done = not actively_watching
+                        rec.subtitle = "已交付，等你验收"
+                        rec.last_event_at = ts
+                        if not actively_watching:
+                            trigger_alert = True
+                            buzz_req = (80, 28, 1, 80, "normal")
+                    elif prev_status == STATUS_IDLE and unread:
+                        new_status = STATUS_DONE
+                        rec.unread_done = True
+                        rec.subtitle = "有未读回复"
+                    else:
+                        # 保留 STATUS_DONE / STATUS_ERR / STATUS_IDLE，等待聚焦或下一轮开启
+                        new_status = prev_status
+                else:
+                    rec.subagent_count = 0
+                    if is_new:
+                        new_status = STATUS_IDLE
+                        rec.subtitle = "当前待命"
+
+                if new_status != prev_status:
+                    rec.status = new_status
+                    rec.state_changed_at = float(item.get("state_started_at") or ts) if is_new else ts
+
+                if not is_new:
+                    if self._evaluate_buzz(buzz_req, actively_watching, ts) and buzz_req:
+                        buzz_queue.append(buzz_req[:4])
+                    if trigger_alert:
+                        self.engine.trigger_alert(rec, ts)
+                        if (ts - self._last_manual_nav_ts) > 8.0 and not actively_watching:
+                            self.engine.selected_key = rec.key
+                        self._record_event("orca", f"{clean_title(rec.title, 10)} → {rec.subtitle}")
+
+            self._orca_seen_keys = seen_orca
+
+            # 移除已被用户关闭或退出 Orca 的纯 Orca 对话卡片
+            for key, rec in list(self.engine.sessions.items()):
+                if rec.terminal_app == "orca" and (not rec.tty) and key not in seen_orca:
+                    del self.engine.sessions[key]
+
+        return buzz_queue
+
     def poll_local_sessions(self) -> None:
         discovered = self.discovery.scan()
+        proc_table = self.discovery.last_proc_table
         now = time.time()
+
+        # 基于进程表与 DB/WAL 变更触发 Orca CLI 巡检（空闲零拉起，彻底消除每 3 秒 114 MB 子进程风暴）
+        orca_parsed = None
+        orca_alive = is_orca_running(proc_table)
+        if not orca_alive:
+            if self._orca_running or self._orca_seen_keys:
+                orca_parsed = self.orca.scan(proc_table=proc_table)
+                self._orca_last_poll_ts = now
+                self._orca_poll_hint = False
+        else:
+            with self._lock:
+                has_active_orca = any(
+                    s.terminal_app == "orca" and s.status in (STATUS_RUN, STATUS_SWARM, STATUS_WAIT)
+                    for s in self.engine.sessions.values()
+                )
+                hint = self._orca_poll_hint
+            if self.orca.should_poll_cli(
+                now=now,
+                last_poll_ts=self._orca_last_poll_ts,
+                has_active_orca=has_active_orca,
+                force_hint=hint,
+            ):
+                orca_parsed = self.orca.scan(proc_table=proc_table)
+                self._orca_last_poll_ts = time.time()
+                self._orca_poll_hint = False
+                self._orca_cli_polls += 1
+
+        buzz_queue: list[tuple[int, int, int, int]] = []
+        if orca_parsed is not None:
+            buzz_queue = self.sync_orca_sessions(orca_parsed, now=now)
+
         with self._lock:
-            seen_keys: set[str] = set()
+            seen_keys: set[str] = set(self._orca_seen_keys)
             for item in discovered:
+                conv_id = item["conversation_id"]
+                explicit_key = self._orca_native_to_key.get(conv_id, "") if conv_id else ""
                 rec = self._find_or_create_session(
-                    conv_id=item["conversation_id"],
+                    conv_id=conv_id,
                     tty=item["tty"],
                     pid=item["pid"],
                     ts=now,
+                    explicit_key=explicit_key,
                 )
                 rec.alive = True
                 rec.pid = item["pid"]
@@ -418,12 +740,19 @@ class OrbitDaemon:
 
             alive_list = [s for s in self.engine.sessions.values() if s.alive]
 
-        self.terminals.sync_bindings_and_titles(alive_list, auto_tab_titles=self.engine.auto_tab_titles)
+        self.terminals.sync_bindings_and_titles(
+            alive_list,
+            auto_tab_titles=self.engine.auto_tab_titles,
+            proc_table=proc_table,
+        )
 
         with self._lock:
             for rec in self.engine.sessions.values():
                 if rec.is_foreground and rec.status == STATUS_DONE:
                     self.engine.mark_focused(rec.key)
+
+        for intensity, dur_ms, count, gap_ms in buzz_queue:
+            self.display.request_haptic(intensity, dur_ms, count, gap_ms)
 
         self._refresh_frame_and_broadcast(force_frame=False)
 
@@ -449,12 +778,14 @@ class OrbitDaemon:
                 if rec:
                     self.engine.mark_focused(rec.key)
                     if self.engine.demo_preset == "live":
-                        ok, msg = self.terminals.focus_session(rec)
+                        with _autorelease_pool():
+                            ok, msg = self.terminals.focus_session(rec)
                         result["focused"] = ok
                         result["message"] = f"{clean_title(rec.title, 12)} · {msg}"
                         self._record_event("focus", result["message"])
                         self._focus_feedback_key = rec.key
-                        self._focus_feedback_text = "✓ 已直达终端" if ok else "未找到窗口"
+                        ok_label = "✓ 已直达 Orca" if rec.terminal_app == "orca" else "✓ 已直达终端"
+                        self._focus_feedback_text = ok_label if ok else "未找到窗口"
                         self._focus_feedback_until = time.time() + 1.4
                         # 手表触摸本身已有轻触反馈，不再补发二次远程震动
                         threading.Timer(1.5, lambda: self._refresh_frame_and_broadcast(force_frame=False)).start()
@@ -480,7 +811,8 @@ class OrbitDaemon:
                     self.engine.select_key(rec.key)
                     self.engine.mark_focused(rec.key)
                     if self.engine.demo_preset == "live":
-                        ok, msg = self.terminals.focus_session(rec)
+                        with _autorelease_pool():
+                            ok, msg = self.terminals.focus_session(rec)
                         result["focused"] = ok
                         result["message"] = f"{clean_title(rec.title, 12)} · {msg}"
                         self._record_event("focus", result["message"])
@@ -722,7 +1054,8 @@ class OrbitDaemon:
                 try:
                     payload = json.loads(data.decode("utf-8"))
                     if isinstance(payload, dict):
-                        self.apply_hook_event(payload)
+                        with _autorelease_pool():
+                            self.apply_hook_event(payload)
                 except Exception:
                     continue
         finally:
@@ -731,7 +1064,8 @@ class OrbitDaemon:
     def _discovery_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                self.poll_local_sessions()
+                with _autorelease_pool():
+                    self.poll_local_sessions()
             except Exception:
                 pass
             self._stop.wait(DISCOVERY_INTERVAL_SECONDS)
@@ -745,19 +1079,38 @@ class OrbitDaemon:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
+            def _safe_write(self, data: bytes) -> None:
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
             def _send_json(self, code: int, obj: Any) -> None:
                 body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def do_GET(self) -> None:  # noqa: N802
                 path = urlparse(self.path).path
                 if path == "/api/health":
-                    self._send_json(200, {"ok": True, "service": "oscar-orbit-v2", "ts": int(time.time())})
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "service": "oscar-orbit-v2",
+                            "axTrusted": _ax_trusted(),
+                            "orcaRunning": daemon._orca_running,
+                            "orcaCliPolls": daemon._orca_cli_polls,
+                            "ts": int(time.time()),
+                        },
+                    )
                     return
                 if path == "/api/state":
                     self._send_json(200, daemon.snapshot())
@@ -774,7 +1127,7 @@ class OrbitDaemon:
                     self.send_header("Content-Length", str(len(jpg)))
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
-                    self.wfile.write(jpg)
+                    self._safe_write(jpg)
                     return
                 if path == "/api/events":
                     self.send_response(200)
@@ -819,7 +1172,7 @@ class OrbitDaemon:
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                self.wfile.write(body)
+                self._safe_write(body)
 
             def do_POST(self) -> None:  # noqa: N802
                 path = urlparse(self.path).path

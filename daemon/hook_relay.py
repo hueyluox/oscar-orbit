@@ -66,10 +66,29 @@ def main() -> int:
     try:
         agy_pid, tty = _find_parent_agy()
         tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        orca_structured = bool(os.environ.get("ORCA_STRUCTURED_SESSION"))
+        orca_pane_key = str(os.environ.get("ORCA_PANE_KEY") or os.environ.get("ORCA_AGENT_PANE") or "")
+        orca_term_handle = str(os.environ.get("ORCA_TERMINAL_HANDLE") or "")
+        is_orca = bool(
+            orca_structured
+            or orca_pane_key
+            or orca_term_handle
+            or os.environ.get("__CFBundleIdentifier") == "com.stablyai.orca"
+        )
+        root_conv_id = ""
+        src_meta = os.environ.get("ANTIGRAVITY_SOURCE_METADATA") or ""
+        if src_meta:
+            try:
+                parsed_meta = json.loads(src_meta)
+                if isinstance(parsed_meta, dict):
+                    root_conv_id = str(parsed_meta.get("rootConversationId") or "")
+            except Exception:
+                pass
         compact = {
             "ts": time.time(),
             "event": event_name,
             "conversationId": str(payload.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""),
+            "rootConversationId": root_conv_id,
             "cwd": str(payload.get("cwd") or ""),
             "modelName": str(payload.get("modelName") or ""),
             "lastUserInput": str(payload.get("lastUserInput") or "")[:120],
@@ -79,6 +98,10 @@ def main() -> int:
             "fullyIdle": payload.get("fullyIdle"),
             "agyPid": agy_pid,
             "tty": tty,
+            "isOrca": is_orca,
+            "orcaStructured": orca_structured,
+            "orcaPaneKey": orca_pane_key,
+            "orcaTerminalHandle": orca_term_handle,
         }
         data = json.dumps(compact, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         # UDP 报文截断保护，单包始终远小于 MTU

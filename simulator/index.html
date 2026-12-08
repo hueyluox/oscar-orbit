@@ -398,6 +398,7 @@
       border: 1px solid var(--border); color: var(--secondary); background: var(--surface);
     }
     .badge.iterm { color: var(--st-5); border-color: rgba(122, 218, 162, 0.35); }
+    .badge.orca { color: var(--st-4); border-color: rgba(112, 183, 255, 0.38); }
 
     .feed {
       display: flex;
@@ -475,7 +476,7 @@
           <button class="seg-btn" data-preset="clock">待机表盘</button>
         </div>
         <div class="action-row">
-          <button class="cta-btn" id="btnJump">⚡ 一键直达当前 / 最急终端</button>
+          <button class="cta-btn" id="btnJump">⚡ 一键直达当前 / 最急窗口</button>
           <button class="ghost-btn" id="btnNext">下一条 ›</button>
         </div>
         <div class="switch-row">
@@ -554,7 +555,8 @@
     function renderRow(s) {
       const col = ST_COLOR[s.st] || ST_COLOR[6];
       const active = state && s.key === state.selectedKey;
-      const term = s.term === "iterm" ? "iTerm2" : s.term === "ghostty" ? "Ghostty" : "终端";
+      const term = s.term === "orca" ? "Orca" : s.term === "iterm" ? "iTerm2" : s.term === "ghostty" ? "Ghostty" : "终端";
+      const badgeCls = s.term === "orca" ? "orca" : s.term === "iterm" ? "iterm" : "";
       return `
         <div class="row ${active ? "active" : ""}" data-key="${esc(s.key)}">
           <span class="dot" style="background:${col};box-shadow:0 0 8px ${col}66"></span>
@@ -563,7 +565,7 @@
             <div class="row-sub">${esc(s.stLabel)} · ${esc(s.sub)}</div>
           </div>
           <div class="row-meta">
-            <span class="badge ${s.term === "iterm" ? "iterm" : ""}">${term}</span>
+            <span class="badge ${badgeCls}">${term}</span>
             <span>${esc(s.elapsedText)}</span>
           </div>
         </div>
@@ -618,7 +620,7 @@
       const idleList = all.filter((s) => s.st === 6);
       let html = "";
       if (!all.length) {
-        html = `<div style="padding:20px;text-align:center;color:var(--muted);font-size:12.5px">暂无运行中的 agy 会话</div>`;
+        html = `<div style="padding:20px;text-align:center;color:var(--muted);font-size:12.5px">暂无运行中的终端 / Orca 会话</div>`;
       } else {
         if (activeList.length) {
           html += `<div class="group-label">进行中 / 需关注 (${activeList.length})</div>`;

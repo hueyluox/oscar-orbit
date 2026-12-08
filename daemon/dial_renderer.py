@@ -8,14 +8,28 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime
+from functools import lru_cache
 import math
+import threading
 import time
 from typing import Any
 
 import AppKit
 import Foundation
 import Quartz
+
+try:
+    import objc
+except Exception:  # pragma: no cover
+    objc = None  # type: ignore[assignment]
+
+_RENDER_LOCK = threading.Lock()
+
+
+def _autorelease_pool():
+    return objc.autorelease_pool() if objc is not None else nullcontext()
 
 SIZE = 466
 VSIZE = 233
@@ -105,6 +119,15 @@ C_MUTED = _rgba(98, 128, 100)
 C_GREEN = _rgba(102, 232, 152)
 C_GREEN_DK = _rgba(20, 62, 36)
 C_BOLT = _rgba(196, 255, 216)
+C_AMBER = _rgba(255, 200, 92)
+C_RED = _rgba(255, 114, 114)
+C_BLUE = _rgba(96, 186, 255)
+C_RING_IDLE_DIM = _rgba(50, 76, 56)
+C_RING_INNER_HILITE = _rgba(244, 248, 232)
+C_FB_OK_FG = _rgba(7, 24, 12)
+C_FB_OK_SHADOW = _rgba(46, 132, 78)
+C_FB_ERR_FG = _rgba(28, 8, 8)
+C_FB_ERR_SHADOW = _rgba(152, 52, 52)
 
 STATUS_STYLE = {
     1: {
@@ -227,6 +250,7 @@ def _draw_pixel_box(
             _fill_px(ix + iw - 2, iy + ih - 2, 1, 1, border_col)
 
 
+@lru_cache(maxsize=32)
 def _font(size: float, bold: bool = True) -> AppKit.NSFont:
     name = "PingFangSC-Semibold" if bold else "PingFangSC-Regular"
     f = AppKit.NSFont.fontWithName_size_(name, size)
@@ -291,7 +315,7 @@ def _draw_pixel_battery(cx: float, cy: float, pct: int, charging: bool) -> None:
         _fill_px(x + 12, cy - 1, 2, 3, col)
         _draw_pixel_text(label, x + bw + 3, cy - 3, col, scale=1, gap=1)
     else:
-        col = _rgba(255, 114, 114) if pct_c <= 15 else (_rgba(255, 200, 92) if pct_c <= 25 else C_SECONDARY)
+        col = C_RED if pct_c <= 15 else (C_AMBER if pct_c <= 25 else C_SECONDARY)
         inner_w = bw + 4 + txt_w
         x = int(round(cx - inner_w / 2.0))
         _fill_px(x, cy - 3, 12, 7, col)
@@ -327,7 +351,7 @@ def _draw_pixel_ring_fullbleed(sessions: list[dict[str, Any]], cur_idx: int) -> 
         is_cur = (i == cur_idx)
         style_col = STATUS_STYLE.get(st, STATUS_STYLE[6])["color"]
         if st == 6:
-            base_col = C_TEXT if is_cur else _rgba(50, 76, 56)
+            base_col = C_TEXT if is_cur else C_RING_IDLE_DIM
         else:
             base_col = style_col
 
@@ -347,7 +371,7 @@ def _draw_pixel_ring_fullbleed(sessions: list[dict[str, Any]], cur_idx: int) -> 
             while rr <= r_outer:
                 px = int(round(VCX + rr * ca))
                 py = int(round(VCY + rr * sa))
-                col = _rgba(244, 248, 232) if (is_cur and rr <= r_inner + 1.1) else base_col
+                col = C_RING_INNER_HILITE if (is_cur and rr <= r_inner + 1.1) else base_col
                 _fill_px(px, py, 1, 1, col)
                 rr += 0.9
 
@@ -437,13 +461,13 @@ def _draw_focus_card(snap: dict[str, Any], now_ts: float) -> None:
     busy = int(snap.get("busy") or 0)
     att = int(snap.get("attention") or 0)
     if total == 0:
-        top_sub, top_col = "暂无运行中的 agy", C_MUTED
+        top_sub, top_col = "暂无运行中的会话", C_MUTED
     elif att > 0 and busy > 0:
-        top_sub, top_col = f"{att} 待处理 · {busy} 运行中", _rgba(255, 200, 92)
+        top_sub, top_col = f"{att} 待处理 · {busy} 运行中", C_AMBER
     elif att > 0:
-        top_sub, top_col = f"{att} 待处理 · 共 {total}", _rgba(255, 200, 92)
+        top_sub, top_col = f"{att} 待处理 · 共 {total}", C_AMBER
     elif busy > 0:
-        top_sub, top_col = f"{busy} 运行中 · 共 {total}", _rgba(96, 186, 255)
+        top_sub, top_col = f"{busy} 运行中 · 共 {total}", C_BLUE
     else:
         top_sub, top_col = f"{total} 个会话待命", C_SECONDARY
     _draw_crisp_text(top_sub, 52, 150, 14, 9.0, top_col, bold=False)
@@ -451,7 +475,7 @@ def _draw_focus_card(snap: dict[str, Any], now_ts: float) -> None:
     # 2. 中央大卡片区
     if cur is None:
         _draw_crisp_text("全部空闲", 96, 170, 26, 16.0, C_TEXT, bold=True)
-        _draw_crisp_text("启动 agy 即自动出现", 128, 176, 16, 9.5, C_SECONDARY, bold=False)
+        _draw_crisp_text("在终端或 Orca 启动即现", 128, 176, 16, 9.5, C_SECONDARY, bold=False)
     else:
         # 像素状态标签框
         st_col = style["color"]
@@ -476,24 +500,28 @@ def _draw_focus_card(snap: dict[str, Any], now_ts: float) -> None:
 
         # 副标题 + 终端来源（清晰 9.5pt）
         term = cur.get("term") or ""
-        term_label = "iTerm2" if term == "iterm" else ("Ghostty" if term == "ghostty" else "终端")
+        term_label = (
+            "Orca"
+            if term == "orca"
+            else ("iTerm2" if term == "iterm" else ("Ghostty" if term == "ghostty" else "终端"))
+        )
         sub = cur.get("sub") or style["label"]
         _draw_crisp_text(f"{sub} · {term_label}", 138.0, 182.0, 15.0, 9.2, C_SECONDARY, bold=False)
 
-        # 3D 街机像素大按钮「▶ 直达终端」
+        # 3D 街机像素大按钮「▶ 直达终端 / 直达 Orca」
         fb_txt = snap.get("focusFeedback") or ""
         if fb_txt:
             ok_fb = fb_txt.startswith("✓")
-            cta_bg = C_GREEN if ok_fb else _rgba(255, 114, 114)
-            cta_fg = _rgba(7, 24, 12) if ok_fb else _rgba(28, 8, 8)
-            cta_shadow = _rgba(46, 132, 78) if ok_fb else _rgba(152, 52, 52)
+            cta_bg = C_GREEN if ok_fb else C_RED
+            cta_fg = C_FB_OK_FG if ok_fb else C_FB_ERR_FG
+            cta_shadow = C_FB_OK_SHADOW if ok_fb else C_FB_ERR_SHADOW
             cta_label = fb_txt.lstrip("✓ ").strip() or "已直达"
             sprite = CHECK_SPRITE
         else:
             cta_bg = style["cta_bg"]
             cta_fg = style["cta_fg"]
             cta_shadow = style["cta_shadow"]
-            cta_label = style["cta"]
+            cta_label = "直达 Orca" if (term == "orca" and style["cta"] == "直达终端") else style["cta"]
             sprite = PLAY_SPRITE
 
         btn_w = 132
@@ -515,54 +543,64 @@ def _new_bitmap_rep(size: int) -> AppKit.NSBitmapImageRep:
 
 
 def _encode_jpeg(rep: AppKit.NSBitmapImageRep, quality: float = 0.72) -> bytes:
+    """用 Foundation getBytes_length_ 提取 JPEG 字节，避开 Python 3.14 + PyObjC 下 bytes(NSData) 泄漏整段缓冲的问题。"""
     data = rep.representationUsingType_properties_(
         AppKit.NSBitmapImageFileTypeJPEG,
         {AppKit.NSImageCompressionFactor: quality, AppKit.NSImageProgressive: False},
     )
-    return bytes(data)
+    if data is None:
+        return b""
+    length = int(data.length())
+    if length <= 0:
+        return b""
+    buf = bytearray(length)
+    data.getBytes_length_(buf, length)
+    return bytes(buf)
 
 
 def render_dial_frames(snap: dict[str, Any], now_ts: float | None = None) -> tuple[bytes, bytes]:
     """233×233 虚拟像素网格锐利绘制 → 最近邻 2× 放大至 466×466，同时输出正向图与 C152 180° 推屏图。"""
     ts = now_ts if now_ts is not None else time.time()
 
-    # 1. 在 233×233 虚拟像素画布上关闭抗锯齿渲染
-    vrep = _new_bitmap_rep(VSIZE)
-    vctx = AppKit.NSGraphicsContext.graphicsContextWithBitmapImageRep_(vrep)
-    vcg = vctx.CGContext()
-    Quartz.CGContextSetAllowsAntialiasing(vcg, False)
-    Quartz.CGContextSetShouldAntialias(vcg, False)
-    Quartz.CGContextSetShouldSmoothFonts(vcg, False)
-    Quartz.CGContextTranslateCTM(vcg, 0.0, float(VSIZE))
-    Quartz.CGContextScaleCTM(vcg, 1.0, -1.0)
+    # 串行化 AppKit 绘制并包裹 autorelease_pool，防止后台常驻线程里 ObjC/CoreGraphics 对象永久堆积泄漏
+    with _RENDER_LOCK, _autorelease_pool():
+        # 1. 在 233×233 虚拟像素画布上关闭抗锯齿渲染
+        vrep = _new_bitmap_rep(VSIZE)
+        vctx = AppKit.NSGraphicsContext.graphicsContextWithBitmapImageRep_(vrep)
+        vcg = vctx.CGContext()
+        Quartz.CGContextSetAllowsAntialiasing(vcg, False)
+        Quartz.CGContextSetShouldAntialias(vcg, False)
+        Quartz.CGContextSetShouldSmoothFonts(vcg, False)
+        Quartz.CGContextTranslateCTM(vcg, 0.0, float(VSIZE))
+        Quartz.CGContextScaleCTM(vcg, 1.0, -1.0)
 
-    flipped_ctx = AppKit.NSGraphicsContext.graphicsContextWithCGContext_flipped_(vcg, True)
-    AppKit.NSGraphicsContext.saveGraphicsState()
-    AppKit.NSGraphicsContext.setCurrentContext_(flipped_ctx)
+        flipped_ctx = AppKit.NSGraphicsContext.graphicsContextWithCGContext_flipped_(vcg, True)
+        AppKit.NSGraphicsContext.saveGraphicsState()
+        try:
+            AppKit.NSGraphicsContext.setCurrentContext_(flipped_ctx)
+            if snap.get("mode") == "clock":
+                _draw_clock_face(snap, ts)
+            else:
+                _draw_focus_card(snap, ts)
+        finally:
+            AppKit.NSGraphicsContext.restoreGraphicsState()
 
-    if snap.get("mode") == "clock":
-        _draw_clock_face(snap, ts)
-    else:
-        _draw_focus_card(snap, ts)
+        # 2. 最近邻 2× 锐利放大到 466×466 正向图（供浏览器控制台显示）
+        up_rep = _new_bitmap_rep(SIZE)
+        up_ctx = AppKit.NSGraphicsContext.graphicsContextWithBitmapImageRep_(up_rep)
+        up_cg = up_ctx.CGContext()
+        Quartz.CGContextSetInterpolationQuality(up_cg, Quartz.kCGInterpolationNone)
+        Quartz.CGContextDrawImage(up_cg, Quartz.CGRectMake(0.0, 0.0, float(SIZE), float(SIZE)), vrep.CGImage())
+        upright_jpg = _encode_jpeg(up_rep)
 
-    AppKit.NSGraphicsContext.restoreGraphicsState()
+        # 3. 整张 466×466 成品旋转 180° 输出给 C152（保持最近邻像素刀刻边缘）
+        rot_rep = _new_bitmap_rep(SIZE)
+        rot_ctx = AppKit.NSGraphicsContext.graphicsContextWithBitmapImageRep_(rot_rep)
+        rot_cg = rot_ctx.CGContext()
+        Quartz.CGContextSetInterpolationQuality(rot_cg, Quartz.kCGInterpolationNone)
+        Quartz.CGContextTranslateCTM(rot_cg, float(SIZE), float(SIZE))
+        Quartz.CGContextRotateCTM(rot_cg, math.pi)
+        Quartz.CGContextDrawImage(rot_cg, Quartz.CGRectMake(0.0, 0.0, float(SIZE), float(SIZE)), up_rep.CGImage())
+        device_jpg = _encode_jpeg(rot_rep)
 
-    # 2. 最近邻 2× 锐利放大到 466×466 正向图（供浏览器控制台显示）
-    up_rep = _new_bitmap_rep(SIZE)
-    up_ctx = AppKit.NSGraphicsContext.graphicsContextWithBitmapImageRep_(up_rep)
-    up_cg = up_ctx.CGContext()
-    Quartz.CGContextSetInterpolationQuality(up_cg, Quartz.kCGInterpolationNone)
-    Quartz.CGContextDrawImage(up_cg, Quartz.CGRectMake(0.0, 0.0, float(SIZE), float(SIZE)), vrep.CGImage())
-    upright_jpg = _encode_jpeg(up_rep)
-
-    # 3. 整张 466×466 成品旋转 180° 输出给 C152（保持最近邻像素刀刻边缘）
-    rot_rep = _new_bitmap_rep(SIZE)
-    rot_ctx = AppKit.NSGraphicsContext.graphicsContextWithBitmapImageRep_(rot_rep)
-    rot_cg = rot_ctx.CGContext()
-    Quartz.CGContextSetInterpolationQuality(rot_cg, Quartz.kCGInterpolationNone)
-    Quartz.CGContextTranslateCTM(rot_cg, float(SIZE), float(SIZE))
-    Quartz.CGContextRotateCTM(rot_cg, math.pi)
-    Quartz.CGContextDrawImage(rot_cg, Quartz.CGRectMake(0.0, 0.0, float(SIZE), float(SIZE)), up_rep.CGImage())
-    device_jpg = _encode_jpeg(rot_rep)
-
-    return upright_jpg, device_jpg
+        return upright_jpg, device_jpg

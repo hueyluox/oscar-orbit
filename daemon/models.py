@@ -53,12 +53,24 @@ def format_elapsed(seconds: int) -> str:
 class SessionRecord:
     """单个 Antigravity CLI 会话的统一内存态。"""
 
-    key: str                          # 稳定主键：优先 conversation_id，否则 tty:<tty>
+    key: str                          # 稳定主键：优先 orca:<sid> 或 conversation_id，否则 tty:<tty>
     conversation_id: str = ""
     pid: int = 0
     tty: str = ""                     # 例如 ttys004
-    terminal_app: str = "other"       # iterm | ghostty | other
-    terminal_id: str = ""             # iTerm2 session id 或 Ghostty terminal id
+    terminal_app: str = "other"       # iterm | ghostty | orca | other
+    terminal_id: str = ""             # iTerm2 session id / Ghostty terminal id / Orca terminal handle
+    slot_order: int = 0               # 非 tty 会话（如 Orca 对话）的稳定槽位序号
+    orca_session_id: str = ""         # Orca orcaSessionId
+    orca_kind: str = ""               # chat | terminal
+    orca_agent_type: str = ""         # antigravity | codex | claude | dsh 等
+    orca_worktree_id: str = ""
+    orca_worktree_selector: str = ""
+    orca_workspace_kind: str = ""     # git | folder-workspace
+    orca_workspace_name: str = ""
+    orca_bot_name: str = ""
+    orca_tab_title: str = ""          # Orca 标签栏实际展示标题，供精准 AX 点击
+    orca_pane_key: str = ""
+    orca_is_active_ws: bool = False
     title: str = "未命名会话"
     subtitle: str = "当前待命"
     status: int = STATUS_IDLE
@@ -99,15 +111,20 @@ class SessionRecord:
             "agents": self.subagent_count,
             "model": self.model_name,
             "fg": self.is_foreground,
+            "agentType": self.orca_agent_type,
+            "workspace": self.orca_workspace_name,
+            "orcaKind": self.orca_kind,
         }
 
 
 def _tty_sort_key(rec: SessionRecord) -> tuple[int, int, float, str]:
-    """按终端 tty 编号稳定排序（ttys000 < ttys002 < ttys013），状态变化时外圈弧段永不乱跳位。"""
+    """外圈稳定占位排序：终端按 tty 编号固定，Orca 对话按标签序号固定，状态变化时永不乱跳位。"""
     m = re.search(r"(\d+)$", rec.tty or "")
     if m:
         return (0, int(m.group(1)), rec.started_at, rec.key)
-    return (1, 0, rec.started_at, rec.key)
+    if rec.slot_order > 0:
+        return (1, int(rec.slot_order), rec.started_at, rec.key)
+    return (2, 0, rec.started_at, rec.key)
 
 
 class OrbitStateEngine:
